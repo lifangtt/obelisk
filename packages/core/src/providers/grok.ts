@@ -1,25 +1,35 @@
 // Copyright (C) 2026 tommy0103 and contributors.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Grok Build (xAI) agent-host sessions. PROTOTYPE: the outer layout is known,
-// the blob payload format is not.
+// Grok Build (xAI) agent-host sessions. PROTOTYPE: shapes below come from a
+// structure-only survey of 4 real sessions; there are no upstream format docs.
 //
-// Layout (observed structure, no upstream format docs):
+// Layout:
 //   <root>/sessions/<uuid>/meta.json       schemaVersion, sessionId, origin,
 //                                          createdAtMs, updatedAtMs, isArchived,
 //                                          workspacePaths, latestRootBlobIdHex
-//   <root>/sessions/<uuid>/session.sqlite  ItemTable(key, value)
+//   <root>/sessions/<uuid>/session.sqlite  ItemTable(key, value):
+//                                            agentHost:sessionManifest {sessionId, origin, createdAtMs,
+//                                              migratedBlobCount, manifestVersion, latestRootBlobIdHex}
+//                                            agentHost:turnModel {modelId, parameters}
+//                                            agentHost:listingProjection {title, updatedAtMs}
 //                                          cursorDiskKV(key, value), keys
 //                                          `agentKv:blob:<sha256hex>` (content-addressed)
 // <root> defaults to ~/.grok/agent-host.
 //
-// Blob content is unverified, so projection is defensive. Each blob is decoded
-// as UTF-8 and parsed as JSON. Starting at latestRootBlobIdHex, any string that
-// names another stored blob is followed depth-first in document order; objects
-// with a `role` become messages in that order. Blobs the root never reaches are
-// kept as `inactive` evidence. A blob that is not JSON, or is JSON without any
-// message shape, becomes one hidden `is_meta` record (text, or null when the
-// bytes are not UTF-8) so nothing the source holds is silently dropped.
+// Blobs are one of three things:
+//   - a JSON message {role: system|user|assistant|tool, content: string|part[],
+//     id?, providerOptions?}. Parts: {type, text}; a tool call
+//     {type, toolCallId, toolName, args}; a tool result
+//     {type, toolCallId, toolName, result, experimental_content}.
+//   - a binary node (protobuf-like, leading 0x0a/0x12), presumably the
+//     root/tree structure. Its encoding is unknown, so it is not followed.
+//   - an empty value.
+// Every JSON message blob is indexed in store (rowid) order; user and
+// assistant messages are visible, system messages hidden harness rows. Tool
+// results link to their call by toolCallId. Every other blob becomes one hidden
+// `is_meta` row, so nothing the source holds is silently dropped. Without the
+// tree there is no supersession evidence, so nothing is marked `inactive`.
 //
 // One unit replaces one whole session. The cursor fingerprints exact stats
 // (mtime, ctime, size, inode) of meta.json, session.sqlite and its WAL.
@@ -34,8 +44,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:p
 
 import { exactStatSync, type ExactFileStats } from './exact-stat.ts';
 import {
-  normalizeObservedCwd, normalizeTranscriptTimestamp, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson,
-  usageFieldsOf, withTextLimit, type UsageFields,
+  normalizeObservedCwd, projectSlugFromPath, sourceInventoryIssue, trunc, truncJson, withTextLimit,
 } from '../parsing.ts';
 import type { SqliteDb } from '../sqlite-types.ts';
 import type {
@@ -46,7 +55,7 @@ import type {
 export type GrokDatabaseOpener = (path: string) => SqliteDb;
 
 const name = 'grok';
-const GROK_CANONICAL_TRANSCRIPT_MARKER = '__grok_canonical_transcript_v1__';
+const GROK_CANONICAL_TRANSCRIPT_MARKER = '__grok_canonical_transcript_v2__';
 const CURSOR_TAG = 'grok-v1';
 const SESSIONS_DIR = 'sessions';
 const META_FILE = 'meta.json';
@@ -56,7 +65,8 @@ const BUSY_TIMEOUT_MS = 500;
 const SESSION_DIR = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BLOB_ID = /^[0-9a-f]{64}$/i;
 const FILE_TOOLS = new Set(['read', 'read_file', 'edit', 'edit_file', 'write', 'write_file']);
-const MAX_DEPTH = 64;
+// eslint-disable-next-line no-control-regex -- Matching control bytes is the point.
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/;
 
 type Json = Record<string, any>;
 
@@ -112,7 +122,6 @@ interface GrokMeta {
   updatedAtMs: number | null;
   isArchived: boolean;
   workspacePaths: string[];
-  latestRootBlobIdHex: string | null;
 }
 
 function readMeta(path: string): GrokMeta {
@@ -126,7 +135,6 @@ function readMeta(path: string): GrokMeta {
     updatedAtMs: count(parsed.updatedAtMs),
     isArchived: parsed.isArchived === true,
     workspacePaths: Array.isArray(parsed.workspacePaths) ? parsed.workspacePaths.filter((p): p is string => typeof p === 'string') : [],
-    latestRootBlobIdHex: str(parsed.latestRootBlobIdHex)?.toLowerCase() ?? null,
   };
 }
 
@@ -179,7 +187,8 @@ function readStore(db: SqliteDb): StoreSnapshot {
     const items = new Map(db.prepare('SELECT key, value FROM ItemTable ORDER BY key').all()
       .map(row => [String(row.key), row.value ?? null] as const));
     const blobs = new Map<string, Uint8Array | string | null>();
-    for (const row of db.prepare('SELECT key, value FROM cursorDiskKV WHERE substr(key, 1, ?) = ? ORDER BY key')
+    // Insertion order is the only message-order evidence the store keeps.
+    for (const row of db.prepare('SELECT key, value FROM cursorDiskKV WHERE substr(key, 1, ?) = ? ORDER BY rowid')
       .all(BLOB_PREFIX.length, BLOB_PREFIX)) {
       const id = String(row.key).slice(BLOB_PREFIX.length).toLowerCase();
       if (BLOB_ID.test(id)) blobs.set(id, row.value ?? null);
@@ -209,6 +218,8 @@ function decode(value: Uint8Array | string | null): Decoded {
       return { kind: 'binary', bytes: value.byteLength };
     }
   }
+  // Protobuf-style tree nodes can be valid UTF-8; control bytes mark them binary.
+  if (text.length === 0 || CONTROL.test(text)) return { kind: 'binary', bytes: text.length };
   const trimmed = text.replace(/^\uFEFF/, '').trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
     try {
@@ -238,7 +249,6 @@ function itemJson(value: Uint8Array | string | null | undefined): Json | null {
 interface Found {
   message: Json;
   blobId: string;
-  reachable: boolean;
 }
 
 interface Leftover {
@@ -246,79 +256,18 @@ interface Leftover {
   decoded: Decoded;
 }
 
-function walkBlobs(snapshot: StoreSnapshot, rootId: string | null): { found: Found[]; leftovers: Leftover[] } {
-  const decoded = new Map<string, Decoded>();
-  const decodedOf = (id: string): Decoded => {
-    if (!decoded.has(id)) decoded.set(id, decode(snapshot.blobs.get(id) ?? null));
-    return decoded.get(id)!;
-  };
-  const visited = new Set<string>();
-  const yielded = new Set<string>();
+// Store order (rowid) is the only ordering evidence: messages carry no
+// timestamps and the tree nodes that link them are not JSON.
+function splitBlobs(snapshot: StoreSnapshot): { found: Found[]; leftovers: Leftover[] } {
   const found: Found[] = [];
-
-  const visitValue = (value: unknown, blobId: string, reachable: boolean, depth: number): void => {
-    if (depth > MAX_DEPTH) return;
-    if (typeof value === 'string') {
-      const ref = value.toLowerCase();
-      if (BLOB_ID.test(ref) && snapshot.blobs.has(ref)) visitBlob(ref, reachable, depth + 1);
-      return;
-    }
-    if (Array.isArray(value)) {
-      for (const entry of value) visitValue(entry, blobId, reachable, depth + 1);
-      return;
-    }
-    const record = object(value);
-    if (record === null) return;
-    if (typeof record.role === 'string') {
-      found.push({ message: record, blobId, reachable });
-      yielded.add(blobId);
-      return;
-    }
-    for (const entry of Object.values(record)) visitValue(entry, blobId, reachable, depth + 1);
-  };
-  const visitBlob = (id: string, reachable: boolean, depth: number): void => {
-    if (visited.has(id)) return;
-    visited.add(id);
-    const blob = decodedOf(id);
-    if (blob.kind === 'json') visitValue(blob.value, id, reachable, depth);
-  };
-
-  if (rootId !== null && snapshot.blobs.has(rootId)) visitBlob(rootId, true, 0);
-  for (const id of snapshot.blobs.keys()) visitBlob(id, false, 0);
-
-  // A blob that produced no message and links no other blob (so is not a
-  // structural container) is kept as raw evidence.
-  const containers = new Set<string>();
-  for (const id of snapshot.blobs.keys()) {
-    const blob = decodedOf(id);
-    if (blob.kind !== 'json') continue;
-    const stack: unknown[] = [blob.value];
-    while (stack.length > 0) {
-      const value = stack.pop();
-      if (typeof value === 'string') {
-        const ref = value.toLowerCase();
-        if (ref !== id && BLOB_ID.test(ref) && snapshot.blobs.has(ref)) containers.add(id);
-      } else if (Array.isArray(value)) stack.push(...value);
-      else if (object(value) !== null) stack.push(...Object.values(value as Json));
-    }
-  }
   const leftovers: Leftover[] = [];
-  for (const id of snapshot.blobs.keys()) {
-    if (yielded.has(id) || containers.has(id)) continue;
-    leftovers.push({ blobId: id, decoded: decodedOf(id) });
+  for (const [blobId, value] of snapshot.blobs) {
+    const decoded = decode(value);
+    const message = decoded.kind === 'json' ? object(decoded.value) : null;
+    if (message !== null && typeof message.role === 'string') found.push({ message, blobId });
+    else leftovers.push({ blobId, decoded });
   }
   return { found, leftovers };
-}
-
-function timestampOf(message: Json): string | null {
-  for (const key of ['createdAtMs', 'timestampMs', 'createdAt', 'timestamp', 'at', 'created_at']) {
-    const value = message[key];
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-      return new Date(value > 1e12 ? value : value * 1000).toISOString();
-    }
-    if (typeof value === 'string' && value.length > 0) return normalizeTranscriptTimestamp(value);
-  }
-  return null;
 }
 
 interface Parts {
@@ -332,10 +281,19 @@ function blockText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) return value.map(blockText).filter(Boolean).join('\n');
   const record = object(value);
-  if (record === null) return '';
-  return typeof record.text === 'string' ? record.text : typeof record.content === 'string' ? record.content : '';
+  return record !== null && typeof record.text === 'string' ? record.text : '';
 }
 
+function resultText(part: Json): string {
+  if (typeof part.result === 'string') return part.result;
+  const fromContent = blockText(part.experimental_content);
+  if (fromContent.length > 0) return fromContent;
+  return part.result === undefined ? '' : JSON.stringify(part.result) ?? '';
+}
+
+// Parts are recognized by shape, not by `type`: a call carries toolCallId,
+// toolName and args; a result carries toolCallId with result or
+// experimental_content. Any other part contributes its `text`.
 function partsOf(message: Json): Parts {
   const texts: string[] = [];
   const thinking: string[] = [];
@@ -348,59 +306,21 @@ function partsOf(message: Json): Parts {
       if (typeof block === 'string') { texts.push(block); continue; }
       const part = object(block);
       if (part === null) continue;
-      const type = str(part.type);
-      if (type === 'text' || type === 'output_text' || type === 'input_text') texts.push(blockText(part));
-      else if (type === 'thinking' || type === 'reasoning') thinking.push(str(part.thinking) ?? blockText(part));
-      else if (type === 'tool_use' || type === 'tool_call' || type === 'function_call') {
-        const id = str(part.id) ?? str(part.call_id);
-        const toolName = str(part.name);
-        if (id !== null && toolName !== null) calls.push({ id, name: toolName, input: part.input ?? part.arguments ?? {} });
-      } else if (type === 'tool_result' || type === 'function_call_output') {
-        const id = str(part.tool_use_id) ?? str(part.call_id);
-        if (id !== null) results.push({ id, content: blockText(part.content ?? part.output), isError: part.is_error === true });
+      const callId = str(part.toolCallId);
+      if (callId !== null && ('result' in part || 'experimental_content' in part)) {
+        results.push({ id: callId, content: resultText(part), isError: part.isError === true });
+      } else if (callId !== null && str(part.toolName) !== null) {
+        calls.push({ id: callId, name: part.toolName as string, input: part.args ?? {} });
+      } else if (part.type === 'reasoning' || part.type === 'thinking') {
+        thinking.push(blockText(part));
+      } else {
+        texts.push(blockText(part));
       }
-    }
-  }
-  for (const key of ['reasoning', 'reasoning_content', 'thinking']) {
-    const value = message[key];
-    if (typeof value === 'string' && value.length > 0) thinking.push(value);
-  }
-  if (Array.isArray(message.tool_calls)) {
-    for (const call of message.tool_calls) {
-      const record = object(call);
-      if (record === null) continue;
-      const fn = object(record.function);
-      const id = str(record.id);
-      const toolName = str(record.name) ?? str(fn?.name);
-      if (id === null || toolName === null) continue;
-      let input: unknown = record.input ?? record.arguments ?? fn?.arguments ?? {};
-      if (typeof input === 'string') {
-        try { input = JSON.parse(input); } catch { /* Keep a non-JSON argument string verbatim. */ }
-      }
-      calls.push({ id, name: toolName, input });
     }
   }
   const text = texts.filter(part => part.length > 0).join('\n');
-  return {
-    text: text.length > 0 ? text : null,
-    thinking: thinking.length > 0 ? thinking.join('\n') : null,
-    calls,
-    results,
-  };
-}
-
-function usageOf(message: Json, hasThinking: boolean): UsageFields {
-  const usage = object(message.usage) ?? object(message.tokenUsage);
-  if (usage === null) return { input_tokens: null, output_tokens: null };
-  const input = count(usage.input_tokens) ?? count(usage.prompt_tokens) ?? count(usage.inputTokens);
-  const output = count(usage.output_tokens) ?? count(usage.completion_tokens) ?? count(usage.outputTokens);
-  return usageFieldsOf({
-    input,
-    cached: usage.cached_tokens ?? usage.cachedTokens ?? object(usage.prompt_tokens_details)?.cached_tokens,
-    output,
-    reasoning: usage.reasoning_tokens ?? usage.reasoningTokens ?? object(usage.completion_tokens_details)?.reasoning_tokens,
-    hasThinking,
-  });
+  const thought = thinking.filter(part => part.length > 0).join('\n');
+  return { text: text.length > 0 ? text : null, thinking: thought.length > 0 ? thought : null, calls, results };
 }
 
 function toolFilePath(toolName: string, input: unknown): string | null {
@@ -420,20 +340,20 @@ function* projectSession(
   meta: GrokMeta, snapshot: StoreSnapshot, sessionId: string, storePath: string,
 ): Generator<TranscriptRecord> {
   const cwd = meta.workspacePaths.map(normalizeObservedCwd).find(path => path !== null) ?? null;
-  const turnModel = itemString(snapshot.items.get('agentHost:turnModel'));
+  const turnModelItem = snapshot.items.get('agentHost:turnModel');
+  const turnModel = str(itemJson(turnModelItem)?.modelId) ?? itemString(turnModelItem);
   const listing = itemJson(snapshot.items.get('agentHost:listingProjection'));
-  const { found, leftovers } = walkBlobs(snapshot, meta.latestRootBlobIdHex);
-  const claimed = new Set<string>();
-  const callMessage = new Map<string, string>();
-  const results = new Set<string>();
+  const manifest = itemJson(snapshot.items.get('agentHost:sessionManifest'));
+  const { found, leftovers } = splitBlobs(snapshot);
   let visibleCount = 0;
-  let endedAt = isoFromMs(meta.updatedAtMs);
   let firstUser: string | null = null;
 
-  const base = (timestamp: string | null, model: string | null) => ({
+  const base = (model: string | null) => ({
     kind: 'message' as const,
     session_id: sessionId,
-    timestamp,
+    // Grok messages carry no timestamps. Detail order comes from the uuid,
+    // which leads with the store ordinal.
+    timestamp: null,
     model,
     is_sidechain: 0 as const,
     agent_id: null,
@@ -441,103 +361,99 @@ function* projectSession(
     skill: null,
     source: name,
   });
-  const emitResult = (id: string, content: string, isError: boolean): TranscriptRecord | null => {
-    const toolUseId = `${sessionId}:${id}`;
-    if (results.has(toolUseId)) return null;
-    results.add(toolUseId);
-    return {
-      kind: 'tool_result',
-      tool_use_id: toolUseId,
-      message_uuid: callMessage.get(toolUseId) ?? '',
-      session_id: sessionId,
-      content: trunc(content),
-      file_path: null,
-      is_error: isError ? 1 : 0,
-    };
-  };
 
-  const perBlob = new Map<string, number>();
-  for (const { message, blobId, reachable } of found) {
-    const position = perBlob.get(blobId) ?? 0;
-    perBlob.set(blobId, position + 1);
-    const ownId = str(message.id) ?? str(message.messageId) ?? str(message.uuid);
-    // Stable across appends: the source's own id, else the content address.
-    const localId = ownId !== null ? `m:${ownId}` : `b:${blobId}:${String(position).padStart(6, '0')}`;
-    if (claimed.has(localId)) continue;
-    claimed.add(localId);
-    const role = str(message.role)?.toLowerCase() ?? 'unknown';
-    const visibility: MessageVisibility = reachable ? 'visible' : 'inactive';
-    const timestamp = timestampOf(message);
-    if (visibility === 'visible' && timestamp !== null && (endedAt === null || timestamp > endedAt)) endedAt = timestamp;
-    const parts = partsOf(message);
-
-    if (role === 'tool' || role === 'function') {
-      const callId = str(message.tool_call_id) ?? str(message.toolCallId) ?? str(message.call_id);
-      if (callId !== null) {
-        const record = emitResult(callId, blockText(message.content), message.is_error === true);
-        if (record !== null) yield record;
-        continue;
-      }
+  // Every message's uuid first, so a result can name its call's message
+  // wherever the two blobs sit in the store.
+  const projected = found.map(({ message, blobId }, index) => ({
+    message,
+    uuid: `${sessionId}:${String(index).padStart(6, '0')}:${str(message.id) ?? blobId.slice(0, 16)}`,
+    role: str(message.role)?.toLowerCase() ?? 'unknown',
+    parts: partsOf(message),
+  }));
+  const callMessage = new Map<string, string>();
+  for (const { uuid, role, parts } of projected) {
+    if (role !== 'assistant') continue;
+    for (const call of parts.calls) {
+      const id = `${sessionId}:${call.id}`;
+      if (!callMessage.has(id)) callMessage.set(id, uuid);
     }
-    // A user turn that only carries tool results is the harness returning them.
-    if (role === 'user' && parts.results.length > 0 && parts.text === null) {
+  }
+  const calls = new Set<string>();
+  const results = new Set<string>();
+
+  for (const { uuid, role, parts } of projected) {
+    if (role === 'tool') {
+      // Results whose call is indexed attach to that call. A result with no
+      // call, or a tool message with nothing linkable, stays as hidden evidence.
+      const orphans: string[] = [];
       for (const result of parts.results) {
-        const record = emitResult(result.id, result.content, result.isError);
-        if (record !== null) yield record;
+        const toolUseId = `${sessionId}:${result.id}`;
+        const callUuid = callMessage.get(toolUseId);
+        if (callUuid === undefined || results.has(toolUseId)) { orphans.push(result.content); continue; }
+        results.add(toolUseId);
+        yield {
+          kind: 'tool_result', tool_use_id: toolUseId, message_uuid: callUuid, session_id: sessionId,
+          content: trunc(result.content), file_path: null, is_error: result.isError ? 1 : 0,
+        };
       }
+      if (orphans.length === 0 && parts.results.length > 0) continue;
+      const text = [...orphans, parts.text ?? ''].filter(part => part.length > 0).join('\n');
+      yield {
+        ...base(null), uuid, type: 'system', parent_uuid: null, role: 'tool',
+        text: text.length > 0 ? trunc(text) : null, content_type: parts.results.length > 0 ? 'tool_result' : text.length > 0 ? 'text' : 'unknown',
+        is_meta: 1, harness_kind: 'other', visibility: 'hidden', input_tokens: null, output_tokens: null,
+      } satisfies MessageRecord;
       continue;
     }
 
-    const uuid = `${sessionId}:${localId}`;
     const conversational = role === 'user' || role === 'assistant';
-    const model = role === 'assistant' ? str(message.model) ?? turnModel : null;
+    const model = role === 'assistant' ? turnModel : null;
     const common = {
-      ...base(timestamp, model),
+      ...base(model),
       is_meta: conversational ? 0 as const : 1 as const,
       harness_kind: conversational ? null : 'other' as const,
     };
-    const effective: MessageVisibility = conversational ? visibility : 'hidden';
-    if (role === 'user' && firstUser === null && parts.text !== null && effective === 'visible') firstUser = parts.text;
+    // System prompts and unknown roles are the harness: stored, out of default retrieval.
+    const visibility: MessageVisibility = conversational ? 'visible' : 'hidden';
+    if (role === 'user' && firstUser === null && parts.text !== null) firstUser = parts.text;
 
     if (role === 'assistant' && parts.thinking !== null) {
-      if (effective === 'visible') visibleCount++;
+      visibleCount++;
       yield {
         ...common, uuid: `${uuid}:thinking`, type: 'assistant', parent_uuid: uuid, role: 'assistant',
-        text: trunc(parts.thinking), content_type: 'thinking', visibility: effective, input_tokens: null, output_tokens: null,
+        text: trunc(parts.thinking), content_type: 'thinking', visibility, input_tokens: null, output_tokens: null,
       } satisfies MessageRecord;
     }
-    if (effective === 'visible') visibleCount++;
+    if (visibility === 'visible') visibleCount++;
     yield {
       ...common,
-      ...(role === 'assistant' ? usageOf(message, parts.thinking !== null) : { input_tokens: null, output_tokens: null }),
       uuid,
       type: conversational ? role : 'system',
       parent_uuid: null,
-      role: conversational ? role : role === 'unknown' ? 'system' : role,
+      role: conversational ? role : 'system',
       text: parts.text === null ? null : trunc(parts.text),
       content_type: parts.text !== null ? 'text' : parts.calls.length > 0 ? 'tool_use' : 'unknown',
-      visibility: effective,
+      visibility,
+      input_tokens: null,
+      output_tokens: null,
     } satisfies MessageRecord;
+    if (role !== 'assistant') continue;
     for (const call of parts.calls) {
       const id = `${sessionId}:${call.id}`;
-      if (callMessage.has(id)) continue;
-      callMessage.set(id, uuid);
+      if (calls.has(id)) continue;
+      calls.add(id);
       yield {
         kind: 'tool_call', id, message_uuid: uuid, session_id: sessionId, name: call.name, presentation: 'default',
         input_json: truncJson(call.input as never) ?? '{}', file_path: toolFilePath(call.name, call.input),
       };
     }
-    for (const result of parts.results) {
-      const record = emitResult(result.id, result.content, result.isError);
-      if (record !== null) yield record;
-    }
   }
 
-  // Blobs with no message shape: preserve them out of default retrieval.
+  // Blobs that are not JSON messages (tree nodes, empty values): kept hidden.
   for (const { blobId, decoded } of leftovers) {
     const text = decoded.kind === 'binary' ? null : decoded.text;
     yield {
-      ...base(null, null),
+      ...base(null),
       uuid: `${sessionId}:blob:${blobId}`,
       type: 'system',
       parent_uuid: null,
@@ -552,13 +468,14 @@ function* projectSession(
     } satisfies MessageRecord;
   }
 
+  const updated = [meta.updatedAtMs, count(listing?.updatedAtMs)].filter((ms): ms is number => ms !== null && ms > 0);
   yield {
     kind: 'session',
     id: sessionId,
     title: str(listing?.title) ?? (firstUser === null ? null : firstUser.split('\n')[0]!.slice(0, 200)),
     project: projectSlugFromPath(cwd),
-    started_at: isoFromMs(meta.createdAtMs),
-    ended_at: endedAt,
+    started_at: isoFromMs(meta.createdAtMs ?? count(manifest?.createdAtMs)),
+    ended_at: updated.length > 0 ? isoFromMs(Math.max(...updated)) : null,
     git_branch: null,
     version: null,
     message_count: visibleCount,

@@ -124,8 +124,9 @@ export const HARNESS_CALLS = {
       ['run_subagent', { title: 'Audit', task: 'Audit the parser' }, { ...delegated, about: 'Audit' }],
     ],
   },
-  // Prototype: only the call the synthetic Grok fixture records. The real tool
-  // names are unknown until the blob format is confirmed.
+  // Prototype: only the call the synthetic Grok fixture records. The part
+  // shapes are surveyed ({toolCallId, toolName, args}); real tool names were not
+  // recorded in the structure-only survey.
   grok: {
     seen: 'fixture',
     calls: [

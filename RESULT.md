@@ -1,8 +1,35 @@
 # RESULT: Grok Build + Muse adapters, phase 1
 
-Branch `feat/grok-muse-adapters` (local only), base `c88518e`. **Not committed**:
-git has no `user.name`/`user.email` configured, and I did not change git config.
-All changes are in the working tree. Nothing was pushed, and no hub data was touched.
+Branch `feat/grok-muse-adapters` (local only), base `c88518e`. Committed as
+`2be96ed` (author `lifangtt`, 2026-12-30 06:30). This session did not make that
+commit. Nothing was pushed, and no hub data was touched.
+
+## Re-verification (2026-12-30, host Node v24.11.0, HEAD `2be96ed`)
+
+| Check | Result |
+| --- | --- |
+| `tests/grok-provider.test.mjs` | 11/11 pass |
+| Touched suites (grok, provider-registry, provider-harness-conformance, query, app-main-settings, usf-viewer) | 175/175 pass |
+| `npm run typecheck` | exit 0 |
+| `npm run lint` (eslint, knip, knip --production) | exit 0 |
+| Full suite `node --test tests/*.test.mjs` | 2150 tests: 2122 pass, 26 fail, 2 skipped |
+| Same 4 failing files at base `c88518e` (clean worktree) | 248 tests: 215 pass, **33 fail** |
+| Same 4 failing files at `2be96ed` | 248 tests: 222 pass, 26 fail |
+
+On Node 24 the 26 failures are in `app-provider-retention` (23),
+`app-zcode-index`, `hermes-provider`, and `messages` (1 each). The retention
+failures fail with `Path is a directory: …/sessions-alias`. Each of these files
+fails at least as often at the base commit, so the Grok change does not cause
+the failures. Node 22, which CONTRIBUTING requires, is still not installed here.
+
+A second isolated check used `/tmp/grok-verify2-4IFA` with `HOME` and
+`OBELISK_HOME` both inside it. It seeded two synthetic sessions, each with a
+root list blob, user, assistant+tool_call, and tool blobs, plus one non-JSON
+blob, then ran `obelisk --local --query`. It returned 2 `grok` sessions,
+`message_count` 2 each, 2 tool calls, 2 hidden fallback rows, and 2
+`search('zebra')` hits.
+
+The sections below are the original report from the first run (Node v26.15.0).
 
 ## Deliverables
 

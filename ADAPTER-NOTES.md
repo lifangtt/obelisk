@@ -60,31 +60,27 @@ reads a SQLite store. Tests read: `tests/app-devin-index.test.mjs`,
 
 ## 2. Grok Build field mapping
 
-Source: `~/.grok/agent-host/sessions/<uuid>/`. The outer layout comes from the
-structure already observed. The **blob payload format is unconfirmed**, so the
-blob rows below describe what the prototype accepts, not a verified upstream format.
+Source: `~/.grok/agent-host/sessions/<uuid>/`. Phase 2 aligned the mapping
+with a **structure-only survey of 4 real sessions** (field names and shapes, no
+content). See `RESULT2.md` for how it differs from phase 1.
 
 | Source | Obelisk field | Notes |
 | --- | --- | --- |
 | directory `<uuid>` | `session.id = grok:<uuid>` | The unit key is `<dir>/session.sqlite`, which is also `jsonl_path`. |
-| `meta.json.createdAtMs` | `session.started_at` | ms → ISO |
-| `meta.json.updatedAtMs` | `session.ended_at` (floor) | Raised to the latest visible message timestamp. |
+| `meta.json.createdAtMs` (else `sessionManifest.createdAtMs`) | `session.started_at` | ms → ISO |
+| max(`meta.json.updatedAtMs`, `listingProjection.updatedAtMs`) | `session.ended_at` | Messages carry no timestamps. |
 | `meta.json.workspacePaths[0]` (first absolute) | `message.cwd`, `session.project` slug | |
-| `meta.json.latestRootBlobIdHex` | Traversal root | Blobs reachable from the root are `visible`. Unreachable message blobs are `inactive`. |
-| `meta.json.isArchived` | (not used yet) | Archived sessions are still indexed. Open question. |
-| `meta.json.schemaVersion`, `origin`, `sessionId` | (not used yet) | No version gate. Malformed meta.json is reported with `reportSkippedArtifact` and the session is retained. |
-| `ItemTable['agentHost:turnModel']` | `message.model` fallback for assistant | |
-| `ItemTable['agentHost:listingProjection'].title` | `session.title` | Otherwise the first line of the first visible user message. |
-| `ItemTable` sessionManifest / fileCheckpointsFromFirstTurn / owningClientInstanceId | (not used) | Format unknown. They still affect the cursor through the file stats. |
-| `cursorDiskKV['agentKv:blob:<sha256>']` | Message source | Decoded as UTF-8, then parsed as JSON. A string value equal to a stored blob id is followed as a reference. |
-| blob object with `role` | `message` | Id: `grok:<uuid>:m:<id>`, or `:b:<blobsha>:<n>` when the object has no own id. |
-| `content` string / `[{type:text}]` | `text`, `content_type: 'text'` | |
-| `reasoning` / `reasoning_content` / `{type:thinking}` | Extra message `…:thinking`, `content_type: 'thinking'` | |
-| `tool_calls[]` (OpenAI shape) / `{type:tool_use}` | `tool_call` (`file_path` for read/edit/write tools) | `function.arguments` is JSON-decoded when possible. |
-| `role:'tool'` + `tool_call_id` / `{type:tool_result}` | `tool_result` linked to the calling message | |
-| `usage.{prompt,completion}_tokens` (+ `cached_tokens`, `reasoning_tokens`) | `input_tokens`, `output_tokens`, `cached_tokens`, `reasoning_tokens` | Anthropic-style `input_tokens`/`output_tokens` are also accepted. |
-| `role` system/other | `is_meta: 1`, `harness_kind: 'other'`, `visibility: 'hidden'` | |
-| blob that is not JSON / JSON with no message and no blob references | Hidden `system` row `…:blob:<sha>`, `is_meta: 1`, `harness_kind: 'other'` | Non-UTF-8 bytes produce `text: null`. |
+| `meta.json` / `sessionManifest.latestRootBlobIdHex` | (not used) | Points at a binary tree node with an unknown encoding. It is not followed, so nothing is marked `inactive`. |
+| `meta.json.isArchived`, `schemaVersion`; `sessionManifest.manifestVersion`, `migratedBlobCount` | (not used) | No version gate. Malformed meta.json is reported with `reportSkippedArtifact` and the session is retained. |
+| `ItemTable['agentHost:turnModel'].modelId` | `message.model` for assistant | A plain-string value is still accepted. `parameters` is ignored. |
+| `ItemTable['agentHost:listingProjection'].title` | `session.title` | Otherwise the first line of the first user message. |
+| `cursorDiskKV['agentKv:blob:<sha256>']`, in rowid order | Message source | JSON object with a string `role` → message. Anything else → hidden row. |
+| message `{role, content, id?, providerOptions?}` | `message`, uuid `grok:<uuid>:<ordinal6>:<id or blobsha[0:16]>` | The ordinal is the message's position in store order. With null timestamps, detail views sort by uuid, so the ordinal keeps store order. |
+| `content` string, or `{type, text}` parts | `text`, `content_type: 'text'` | `{type:'reasoning'|'thinking'}` parts become a `…:thinking` row. |
+| part `{type, toolCallId, toolName, args}` (on an assistant message) | `tool_call` id `grok:<uuid>:<toolCallId>` | `file_path` is set for read/edit/write tools. |
+| `role:'tool'` part `{type, toolCallId, toolName, result, experimental_content}` | `tool_result` linked by `toolCallId` to the call's message | Content is `result` when it is a string, else the text of `experimental_content`. A result with no indexed call becomes a hidden `role:'tool'` row. |
+| `role:'system'` | `is_meta: 1`, `harness_kind: 'other'`, `visibility: 'hidden'` | |
+| non-JSON blob (protobuf-like, leading 0x0a/0x12), empty blob | Hidden `system` row `…:blob:<sha>`, `is_meta: 1`, `harness_kind: 'other'`, `text: null` | Values with control bytes or no bytes count as binary. Other UTF-8 non-JSON is kept as text. |
 
 Deletion: when a session directory or the root disappears, the session is
 **retained**, never tombstoned. There is no evidence yet of how Grok deletes or
