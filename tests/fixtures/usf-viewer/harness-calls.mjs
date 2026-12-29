@@ -124,6 +124,14 @@ export const HARNESS_CALLS = {
       ['run_subagent', { title: 'Audit', task: 'Audit the parser' }, { ...delegated, about: 'Audit' }],
     ],
   },
+  // Prototype: only the call the synthetic Grok fixture records. The real tool
+  // names are unknown until the blob format is confirmed.
+  grok: {
+    seen: 'fixture',
+    calls: [
+      ['read_file', { path: 'src/a.ts' }, readA],
+    ],
+  },
   hermes: {
     seen: 'source',
     calls: [

@@ -9,6 +9,7 @@ import codex from '@lobehub/icons-static-svg/icons/codex.svg?inline';
 import copilot from '@lobehub/icons-static-svg/icons/githubcopilot.svg?inline';
 import deepseek from '@lobehub/icons-static-svg/icons/deepseek.svg?inline';
 import devin from '@lobehub/icons-static-svg/icons/devin.svg?inline';
+import grok from '@lobehub/icons-static-svg/icons/grok.svg?inline';
 import hermes from '@lobehub/icons-static-svg/icons/hermesagent.svg?inline';
 import kimi from '@lobehub/icons-static-svg/icons/kimi.svg?inline';
 import kiro from '@lobehub/icons-static-svg/icons/kiro.svg?inline';
@@ -30,6 +31,7 @@ const MARKS: ReadonlyMap<string, string> = new Map([
   ['copilot', copilot],
   ['deepseek', deepseek],
   ['devin', devin],
+  ['grok', grok],
   ['hermes', hermes],
   ['kimi', kimi],
   ['kiro', kiro],

@@ -22,6 +22,7 @@ const CHECKED_IN = {
   deepseek: 'deepseek-tree.test.mjs',
   devin: 'app-devin-index.test.mjs',
   dsbot: 'dsbot-provider.test.mjs',
+  grok: 'grok-provider.test.mjs',
   hermes: 'hermes-provider.test.mjs',
   kimi: 'kimi-parse.test.mjs',
   kiro: 'kiro-provider.test.mjs',

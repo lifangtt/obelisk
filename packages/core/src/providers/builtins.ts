@@ -12,6 +12,7 @@ import { createCopilotProvider, type CopilotChronicleOpener } from './copilot.ts
 import { createDeepseekProvider } from './deepseek.ts';
 import { createDevinProvider, type DevinDatabaseOpener } from './devin.ts';
 import { createDsBotProvider } from './dsbot.ts';
+import { createGrokProvider, type GrokDatabaseOpener } from './grok.ts';
 import { createHermesProvider, type HermesStoreOpener } from './hermes.ts';
 import { createKimiProvider } from './kimi.ts';
 import { createKiroProvider, type KiroDatabaseOpener } from './kiro.ts';
@@ -54,6 +55,7 @@ export function createBuiltinProviderRegistry(
     openOpencodeDatabase,
     openDevinDatabase,
     openAntigravityDatabase,
+    openGrokDatabase,
     dedupeDsbotRoot = true,
     resolveCanonicalRoot = canonicalProviderRoot,
   }: {
@@ -72,6 +74,7 @@ export function createBuiltinProviderRegistry(
     openOpencodeDatabase?: OpencodeDatabaseOpener;
     openDevinDatabase?: DevinDatabaseOpener;
     openAntigravityDatabase?: AntigravityDatabaseOpener;
+    openGrokDatabase?: GrokDatabaseOpener;
     dedupeDsbotRoot?: boolean;
     resolveCanonicalRoot?: CanonicalRootResolver;
   } = {},
@@ -111,6 +114,7 @@ export function createBuiltinProviderRegistry(
     deepseekProvider,
     createDevinProvider({ rootDir: roots['devin'], homeDir, openDatabase: openDevinDatabase }),
     effectiveDsbotProvider,
+    createGrokProvider({ rootDir: roots['grok'], homeDir, openDatabase: openGrokDatabase }),
     createHermesProvider({ rootDir: roots['hermes'], openStore: openHermesStore }),
     createKimiProvider({ rootDir: roots['kimi'] }),
     createKiroProvider({ rootDir: roots['kiro'], openDatabase: openKiroDatabase }),
